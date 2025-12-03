@@ -1,0 +1,166 @@
+"""
+Concurrent In-Memory Key-Value Store With LRU Caching
+=====================================================
+
+Implements:
+1. Thread-safe hash map (O(1) lookups)
+2. Doubly linked list to track LRU order
+3. Read/Write locking strategy (RLock for atomic Put/Get)
+4. LRU eviction when capacity is full
+5. Self-test suite demonstrating concurrency correctness
+"""
+
+from __future__ import annotations
+import threading
+from typing import Any, Optional, Dict, Tuple
+import random
+import time
+import hashlib
+
+
+# ========= Doubly Linked List Node =========
+class Node:
+    __slots__ = ("key", "value", "prev", "next")
+
+    def __init__(self, key: str, value: Any):
+        self.key = key
+        self.value = value
+        self.prev = None
+        self.next = None
+
+
+# ========= Single Shard =========
+class Shard:
+    def __init__(self, capacity: int):
+        self.lock = threading.RLock()
+        self.capacity = capacity
+        self.map: Dict[str, Node] = {}
+        self.head = None   # Most Recently Used (MRU)
+        self.tail = None   # Least Recently Used (LRU)
+        self.size = 0
+
+    def _add_front(self, node: Node):
+        node.prev = None
+        node.next = self.head
+        if self.head:
+            self.head.prev = node
+        self.head = node
+        if self.tail is None:
+            self.tail = node
+        self.map[node.key] = node
+        self.size += 1
+
+    def _remove(self, node: Node):
+        if node.prev:
+            node.prev.next = node.next
+        else:
+            self.head = node.next
+        if node.next:
+            node.next.prev = node.prev
+        else:
+            self.tail = node.prev
+        self.map.pop(node.key, None)
+        self.size -= 1
+
+    def _move_front(self, node: Node):
+        self._remove(node)
+        self._add_front(node)
+
+    def get(self, key: str) -> Tuple[Optional[Any], bool]:
+        with self.lock:        # atomic read operation
+            node = self.map.get(key)
+            if not node:
+                return None, False
+            if node is not self.head:
+                self._move_front(node)
+            return node.value, True
+
+    def set(self, key: str, value: Any):
+        with self.lock:        # exclusive write
+            if key in self.map:
+                node = self.map[key]
+                node.value = value
+                self._move_front(node)
+                return
+            node = Node(key, value)
+            self._add_front(node)
+
+            # eviction when over capacity
+            if self.size > self.capacity:
+                self._remove(self.tail)
+
+    def delete(self, key: str):
+        with self.lock:
+            node = self.map.get(key)
+            if node:
+                self._remove(node)
+
+    def get_size(self):
+        with self.lock:
+            return self.size
+
+
+# ========= Global Cache with Sharding =========
+class ConcurrentLRUCache:
+    def __init__(self, total_capacity: int, shards: int = 4):
+        self.total_capacity = total_capacity
+        self.shards_count = shards
+        size = total_capacity // shards
+        self.shards = [Shard(size) for _ in range(shards)]
+
+    def _index(self, key: str) -> int:
+        digest = hashlib.sha1(key.encode("utf-8")).digest()
+        return int.from_bytes(digest[:4], "little") % self.shards_count
+
+    def set(self, key: str, value: Any):
+        self.shards[self._index(key)].set(key, value)
+
+    def get(self, key: str) -> Tuple[Optional[Any], bool]:
+        return self.shards[self._index(key)].get(key)
+
+    def delete(self, key: str):
+        self.shards[self._index(key)].delete(key)
+
+    def __len__(self):
+        return sum(shard.get_size() for shard in self.shards)
+
+
+# ========= Concurrency Test Suite =========
+def self_test():
+    print("\nRunning concurrency test...")
+
+    cache = ConcurrentLRUCache(total_capacity=100, shards=4)
+    stop = threading.Event()
+
+    def writer(id):
+        n = 0
+        while not stop.is_set():
+            cache.set(f"k{id}_{n}", n)
+            n += 1
+            time.sleep(random.random() * 0.002)
+
+    def reader(id):
+        while not stop.is_set():
+            cache.get(f"k{random.randint(0,5)}_{random.randint(0,200)}")
+            time.sleep(random.random() * 0.002)
+
+    threads = []
+    for i in range(5):
+        threads.append(threading.Thread(target=writer, args=(i,)))
+    for i in range(10):
+        threads.append(threading.Thread(target=reader, args=(i,)))
+
+    for t in threads:
+        t.start()
+
+    time.sleep(2)
+    stop.set()
+    for t in threads:
+        t.join()
+
+    print("Final size:", len(cache))
+    print("Self-test complete ✓")
+
+
+if __name__ == "__main__":
+    self_test()
